@@ -1,8 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useState, useMemo } from 'react'
 import { api, ApiRequestError } from './api'
 import { buildConfig, computeBundle, type MatchBundle } from './match'
 import type { MatchEvent, MatchConfig, LiveScore } from '@cricket-app/core'
 import { renderToStaticMarkup } from 'react-dom/server'
+import { configsEqual, getConfigDiff } from './configDiff'
 
 interface EditMatchScreenProps {
   matchId: string
@@ -15,6 +16,7 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [bundle, setBundle] = useState<MatchBundle | null>(null)
+  const [rawConfig, setRawConfig] = useState<MatchConfig | null>(null)
   const [config, setConfig] = useState<Partial<MatchConfig>>({})
   const [activeTab, setActiveTab] = useState<'setup' | 'lineups' | 'events'>('setup')
   const [isFinished, setIsFinished] = useState(false)
@@ -48,9 +50,10 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
       // Check if match is finished
       const finished = await api.isMatchFinished(matchId)
       setIsFinished(finished)
-      // Load match version for optimistic locking
+      // Load match version AND raw config for optimistic locking and identity preservation
       const versioned = await api.getMatchWithVersion(matchId)
       setMatchVersion(versioned.updatedAt)
+      setRawConfig(versioned.config)
       // Initialize form fields from config
       setTeamAName(b.config.teamAId)
       setTeamBName(b.config.teamBId)
@@ -70,32 +73,38 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
   }
 
   function buildNewConfig(): MatchConfig {
-    if (!bundle) throw new Error('No bundle loaded')
-    const newConfig = buildConfig(
-      {
-        teamAId: teamAName,
-        teamBId: teamBName,
-        lineups: bundle.config.lineups,
-        oversPerInnings: overs,
-        powerplayOvers: powerplay,
-        maxWickets,
-        superOverEnabled,
-        superOverOvers,
-        superOverMaxWickets,
-      },
-      matchId,
-    )
-    // Use updated playerRefs from config state (includes lineups tab edits)
-    newConfig.playerRefs = config.playerRefs ?? bundle.config.playerRefs ?? {}
-    return newConfig
+    if (!rawConfig) throw new Error('No raw config loaded')
+    // Start from raw config (preserves matchId, ownerId, scorerTokenHash, etc.)
+    // Override only the editable fields
+    return {
+      ...rawConfig,
+      teamAId: teamAName,
+      teamBId: teamBName,
+      oversPerInnings: overs,
+      powerplayOvers: powerplay,
+      maxWickets,
+      superOverEnabled,
+      superOverOvers,
+      superOverMaxWickets,
+      // Use updated playerRefs from config state (includes lineups tab edits)
+      playerRefs: config.playerRefs ?? rawConfig.playerRefs ?? {},
+    }
   }
 
+  // Memoized config comparison for UI
+  const newConfig = useMemo(() => (rawConfig ? buildNewConfig() : null), [rawConfig, teamAName, teamBName, overs, powerplay, maxWickets, superOverEnabled, superOverOvers, superOverMaxWickets, config.playerRefs])
+  const configChanged = useMemo(() => newConfig && rawConfig && !configsEqual(newConfig, rawConfig), [newConfig, rawConfig])
+  const configDiff = useMemo(() => newConfig && rawConfig ? getConfigDiff(rawConfig, newConfig) : [], [newConfig, rawConfig])
+
   async function handleSaveConfig() {
-    if (!bundle || !matchVersion) return
+    if (!bundle || !matchVersion || !newConfig) return
     setError(null)
-    const newConfig = buildNewConfig()
     if (isFinished) {
       // For finished matches, show confirm dialog with reason
+      if (!configChanged) {
+        setError('No changes to save')
+        return
+      }
       setConfirmPayload({ config: newConfig, events: bundle.events, reason: '' })
       setConfirmReason('')
       setShowConfirm(true)
@@ -123,11 +132,14 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
   }
 
   async function handleSaveEvents() {
-    if (!bundle || !matchVersion) return
+    if (!bundle || !matchVersion || !newConfig) return
     setError(null)
     if (isFinished) {
       // For finished matches, show confirm dialog with reason
-      const newConfig = buildNewConfig()
+      if (!configChanged) {
+        setError('No changes to save')
+        return
+      }
       setConfirmPayload({ config: newConfig, events: bundle.events, reason: '' })
       setConfirmReason('')
       setShowConfirm(true)
@@ -285,8 +297,8 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
             </div>
 
             <div className="btn-row" style={{ marginTop: 16 }}>
-              <button className="btn accent" onClick={handleSaveConfig} disabled={saving || (isFinished && !canEditFinished())}>
-                {saving ? 'Saving…' : isFinished ? 'Save Match Setup (Requires Confirmation)' : 'Save Match Setup'}
+              <button className="btn accent" onClick={handleSaveConfig} disabled={saving || (isFinished && (!canEditFinished() || !configChanged))}>
+                {saving ? 'Saving…' : isFinished ? (configChanged ? 'Save Match Setup (Requires Confirmation)' : 'No Changes') : 'Save Match Setup'}
               </button>
             </div>
           </div>
@@ -330,8 +342,8 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
               </div>
             )}
             <div className="btn-row" style={{ marginTop: 16 }}>
-              <button className="btn accent" onClick={handleSaveConfig} disabled={saving || (isFinished && !canEditFinished())}>
-                {saving ? 'Saving…' : isFinished ? 'Save Lineups (Requires Confirmation)' : 'Save Lineups'}
+              <button className="btn accent" onClick={handleSaveConfig} disabled={saving || (isFinished && (!canEditFinished() || !configChanged))}>
+                {saving ? 'Saving…' : isFinished ? (configChanged ? 'Save Lineups (Requires Confirmation)' : 'No Changes') : 'Save Lineups'}
               </button>
             </div>
           </div>
@@ -370,8 +382,8 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
               </div>
             )}
             <div className="btn-row" style={{ marginTop: 16 }}>
-              <button className="btn accent" onClick={handleSaveEvents} disabled={saving || (isFinished && !canEditFinished())}>
-                {saving ? 'Saving…' : isFinished ? 'Save Events (Requires Confirmation)' : 'Save Events'}
+              <button className="btn accent" onClick={handleSaveEvents} disabled={saving || (isFinished && (!canEditFinished() || !configChanged))}>
+                {saving ? 'Saving…' : isFinished ? (configChanged ? 'Save Events (Requires Confirmation)' : 'No Changes') : 'Save Events'}
               </button>
             </div>
           </div>
@@ -407,13 +419,24 @@ export function EditMatchScreen({ matchId, onBack, onSaved }: EditMatchScreenPro
               {confirmPayload && (
                 <div style={{ marginTop: 12, padding: 12, background: 'var(--surface)', borderRadius: 8, fontSize: 12, maxHeight: 200, overflow: 'auto' }}>
                   <strong>Changes summary:</strong>
-                  <pre style={{ margin: '8px 0', whiteSpace: 'pre-wrap' }}>
-                    {JSON.stringify({
-                      configChanged: JSON.stringify(confirmPayload.config) !== JSON.stringify(bundle?.config),
-                      eventsCount: confirmPayload.events.length,
-                      reason: confirmReason || '(not provided)',
-                    }, null, 2)}
-                  </pre>
+                  <div style={{ marginTop: 8 }}>
+                    <strong>Config changes:</strong>
+                    {configDiff.length > 0 ? (
+                      <ul style={{ margin: '4px 0', paddingLeft: 20 }}>
+                        {configDiff.map((change, i) => (
+                          <li key={i} style={{ fontFamily: 'monospace' }}>{change}</li>
+                        ))}
+                      </ul>
+                    ) : (
+                      <span className="muted" style={{ marginLeft: 8 }}>No config changes</span>
+                    )}
+                    <div style={{ marginTop: 8 }}>
+                      <strong>Events:</strong> {confirmPayload.events.length} events
+                    </div>
+                    <div style={{ marginTop: 8 }}>
+                      <strong>Reason:</strong> {confirmReason || <span className="muted">(not provided)</span>}
+                    </div>
+                  </div>
                 </div>
               )}
               <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end', marginTop: 16 }}>
